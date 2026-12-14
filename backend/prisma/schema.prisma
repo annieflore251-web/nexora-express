@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client"
   output   = "../src/generated/prisma"
@@ -25,42 +24,90 @@ enum ParcelStatus {
   RETURNED
 }
 
-model User {
-  id           String   @id @default(uuid())
-  fullName     String
-  email        String?  @unique
-  phone        String?  @unique
-  passwordHash String
-  role         Role     @default(COURIER)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  auditLogs AuditLog[]
-  deliveryAttempts DeliveryAttempt[]
+enum BordereauStatus {
+  RECEIVED
+  PROCESSING
+  NEEDS_REVIEW
+  VALIDATED
+  FAILED
+}
+enum TourStatus {
+  PLANNED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
 
-  registeredParcels Parcel[] @relation("ParcelRegisteredBy")
-  assignedParcels   Parcel[] @relation("ParcelAssignedCourier")
+
+enum CODCollectionStatus {
+  COLLECTED
+  HANDED_OVER
+  RECONCILED
+  DISPUTED
+}
+
+enum CODCollectionMethod {
+  CASH
+  MOBILE_MONEY
+  OTHER
+}
+model User {
+  id               String            @id @default(uuid())
+  fullName         String
+  email            String?           @unique
+  phone            String?           @unique
+  passwordHash     String
+  role             Role              @default(COURIER)
+  isActive         Boolean           @default(true)
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  auditLogs        AuditLog[]
+    toursAsCourier Tour[] @relation("TourCourier")
+  toursCreated   Tour[] @relation("TourCreatedBy")
+  deliveryAttempts DeliveryAttempt[]
+  courierLocations CourierLocation[]
+
+  registeredParcels Parcel[]              @relation("ParcelRegisteredBy")
+  assignedParcels   Parcel[]              @relation("ParcelAssignedCourier")
   statusChanges     ParcelStatusHistory[]
-    agencyId      String?
-  partnerAgency Agency? @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  agencyId          String?
+  partnerAgency     Agency?               @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  codCollections CODCollection[] @relation("CODCourier")
+  codHandovers CODHandover[] @relation("CODHandoverCourier")
+  codHandoverReceipts CODHandover[] @relation("CODHandoverReceiver")
+  codReconciliations CODHandover[] @relation("CODReconciler")
 }
 
 model Parcel {
-  id                    String       @id @default(uuid())
-  trackingNumber        String       @unique
+  id                     String            @id @default(uuid())
+  trackingNumber         String            @unique
   externalTrackingNumber String?
-  sendingAgency         String?
-  agencyId String?
-agency   Agency? @relation(fields: [agencyId], references: [id], onDelete: SetNull)
-  recipientName         String
-  recipientPhone        String
-  recipientAddress      String?
-  deliveryInstructions  String?
-  description           String?
-  conditionOnArrival    String?
-  sealNumber            String?
-  status                ParcelStatus @default(RECEIVED)
-  deliveryAttempts DeliveryAttempt[]
+  sendingAgency          String?
+  agencyId               String?
+  agency                 Agency?           @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  bordereauId            String?
+  bordereau              Bordereau?        @relation(fields: [bordereauId], references: [id], onDelete: SetNull)
+  recipientName          String
+  recipientPhone         String
+  recipientAddress       String?
+  deliveryInstructions   String?
+  description            String?
+  conditionOnArrival     String?
+  sealNumber             String?
+    sealConditionAtDelivery       String?
+  sealInspectedAt              DateTime?
+  deliveryConfirmationMethod   String?
+  sealRemovedAt                 DateTime?
+  sealDisputeOpenedAt DateTime?
+  sealDisputeReason String?
+  sealDisputeResolvedAt DateTime?
+  status                 ParcelStatus      @default(RECEIVED)
+  deliveryAttempts       DeliveryAttempt[]
+  rating                 ParcelRating?
+  recipientLatitude      Float?
+  recipientLongitude     Float?
+    tourAssignments TourParcel[]
+    
 
   registeredById String
   registeredBy   User   @relation("ParcelRegisteredBy", fields: [registeredById], references: [id])
@@ -68,27 +115,32 @@ agency   Agency? @relation(fields: [agencyId], references: [id], onDelete: SetNu
   assignedCourierId String?
   assignedCourier   User?   @relation("ParcelAssignedCourier", fields: [assignedCourierId], references: [id])
 
-  receivedAt DateTime  @default(now())
-  deliveredAt DateTime?
-  createdAt  DateTime  @default(now())
-  updatedAt  DateTime  @updatedAt
-  unclaimedAt DateTime?
-  deliveredToName  String?
-deliveryProofNote String?
+  receivedAt        DateTime  @default(now())
+  deliveredAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  unclaimedAt       DateTime?
+  deliveredToName   String?
+  deliveryProofNote String?
 
-  statusHistory ParcelStatusHistory[]
-photos        ParcelPhoto[]
-deliveryOtps  DeliveryOtp[]
-  deliveryZone             String?
-  recipientConfirmationToken String?   @unique
-recipientConfirmedAt       DateTime?
-preferredDeliveryDate      DateTime?
-preferredTimeSlot          String?
-  deliveryFee              Int?
-  isExpress                Boolean @default(false)
-  isBulky                  Boolean @default(false)
-  isCashOnDelivery         Boolean @default(false)
-  isSecondPresentation     Boolean @default(false)
+  statusHistory              ParcelStatusHistory[]
+  photos                     ParcelPhoto[]
+  deliveryOtps               DeliveryOtp[]
+  deliveryZone               String?
+  recipientConfirmationToken String?               @unique
+  ratingToken                String?               @unique
+  rescheduleToken            String?               @unique
+  rescheduleTokenExpiry      DateTime?
+  recipientConfirmedAt       DateTime?
+  preferredDeliveryDate      DateTime?
+  preferredTimeSlot          String?
+  deliveryFee                Int?
+  isExpress                  Boolean               @default(false)
+  isBulky                    Boolean               @default(false)
+  isCashOnDelivery           Boolean               @default(false)
+  codAmount                  Int?
+  codCollection              CODCollection?
+  isSecondPresentation       Boolean               @default(false)
 
   @@index([status])
   @@index([recipientPhone])
@@ -96,13 +148,13 @@ preferredTimeSlot          String?
 }
 
 model ParcelStatusHistory {
-  id        String       @id @default(uuid())
-  parcelId  String
-  status    ParcelStatus
-  note      String?
+  id          String       @id @default(uuid())
+  parcelId    String
+  status      ParcelStatus
+  note        String?
   changedById String
-  changedBy User         @relation(fields: [changedById], references: [id])
-  changedAt DateTime     @default(now())
+  changedBy   User         @relation(fields: [changedById], references: [id])
+  changedAt   DateTime     @default(now())
 
   parcel Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
 
@@ -121,7 +173,6 @@ model ParcelPhoto {
   @@index([parcelId])
 }
 
-
 model AuditLog {
   id        String   @id @default(uuid())
   userId    String?
@@ -137,72 +188,229 @@ model AuditLog {
   @@index([createdAt])
 }
 
-
 model Agency {
-  id          String   @id @default(uuid())
-  name        String
-  code        String   @unique
-  city        String?
-  address     String?
-  phone       String?
-  email       String?
-  isActive    Boolean  @default(true)
+  id                String      @id @default(uuid())
+  name              String
+  code              String      @unique
+  city              String?
+  address           String?
+  phone             String?
+  email             String?
+  bordereaux        Bordereau[]
+  isActive          Boolean     @default(true)
   holdingPeriodDays Int?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-    partnerUsers User[]
+  commissionRate Float @default(15)
+  conventionStartDate DateTime?
+  conventionEndDate DateTime?
+  compensationCeiling Int?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  partnerUsers      User[]
+  latitude          Float?
+  longitude         Float?
 
-  parcels     Parcel[]
+  parcels Parcel[]
 
   @@index([name])
   @@index([city])
 }
+
 model DeliveryOtp {
-  id           String    @id @default(uuid())
-  parcelId     String
-  codeHash     String
-  expiresAt    DateTime
-  verifiedAt   DateTime?
-  attempts     Int       @default(0)
-  createdAt    DateTime  @default(now())
+  id         String    @id @default(uuid())
+  parcelId   String
+  codeHash   String
+  expiresAt  DateTime
+  verifiedAt DateTime?
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now())
 
   parcel Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
 
   @@index([parcelId, createdAt])
   @@index([expiresAt])
 }
+
 model DeliveryAttempt {
-  id            String   @id @default(uuid())
+  id            String    @id @default(uuid())
   parcelId      String
   courierId     String?
   attemptNumber Int
   outcome       String
   failureReason String?
   notes         String?
-  attemptedAt   DateTime @default(now())
+  attemptedAt   DateTime  @default(now())
   rescheduledAt DateTime?
 
-  parcel  Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
-  courier User?  @relation(fields: [courierId], references: [id], onDelete: SetNull)
+  parcel            Parcel    @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+  courier           User?     @relation(fields: [courierId], references: [id], onDelete: SetNull)
+  recipientChoice   String?
+  relayPointDetails String?
+  resolvedAt        DateTime?
 
   @@unique([parcelId, attemptNumber])
   @@index([parcelId, attemptedAt])
   @@index([courierId])
-  recipientChoice    String?
-relayPointDetails  String?
-resolvedAt         DateTime?
 }
+
 model PricingRule {
-  id                         String   @id @default(uuid())
-  zone                       String   @unique
-  baseFee                    Int
-  expressSurcharge           Int      @default(0)
-  bulkySurcharge             Int      @default(0)
-  cashOnDeliverySurcharge    Int      @default(0)
+  id                          String   @id @default(uuid())
+  zone                        String   @unique
+  baseFee                     Int
+  expressSurcharge            Int      @default(0)
+  bulkySurcharge              Int      @default(0)
+  cashOnDeliverySurcharge     Int      @default(0)
   secondPresentationSurcharge Int      @default(0)
-  isActive                   Boolean  @default(true)
-  createdAt                  DateTime @default(now())
-  updatedAt                  DateTime @updatedAt
+  isActive                    Boolean  @default(true)
+  createdAt                   DateTime @default(now())
+  updatedAt                   DateTime @updatedAt
 
   @@index([isActive])
 }
+
+model Bordereau {
+  id                String          @id @default(uuid())
+  reference         String?
+  originalImagePath String
+  status            BordereauStatus @default(RECEIVED)
+  extractedData     Json?
+  confidenceScore   Float?
+  processingError   String?
+  receivedAt        DateTime        @default(now())
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  agencyId String?
+  agency   Agency? @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+
+  parcels              Parcel[]
+  handedOverAt         DateTime?
+  handedOverBy         String?
+  receivedBy           String?
+  receivedCount        Int?
+  handoverSignatureUrl String?
+  handoverPhotoUrl     String?
+
+  @@index([status, receivedAt])
+  @@index([agencyId])
+}
+
+model ParcelRating {
+  id        String   @id @default(uuid())
+  parcelId  String   @unique
+  rating    Int
+  comment   String?
+  createdAt DateTime @default(now())
+
+  parcel Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  @@index([rating])
+  @@index([createdAt])
+}
+
+model CourierLocation {
+  id         String   @id @default(uuid())
+  courierId  String
+  latitude   Float
+  longitude  Float
+  accuracy   Float?
+  recordedAt DateTime @default(now())
+
+  courier User @relation(fields: [courierId], references: [id], onDelete: Cascade)
+
+  @@index([courierId, recordedAt])
+}
+model Tour {
+  id          String     @id @default(uuid())
+  reference   String     @unique
+  plannedDate DateTime
+  status      TourStatus @default(PLANNED)
+  notes       String?
+  startedAt   DateTime?
+  completedAt DateTime?
+
+  courierId  String
+  createdById String
+
+  courier  User @relation("TourCourier", fields: [courierId], references: [id], onDelete: Restrict)
+  createdBy User @relation("TourCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+
+  parcels   TourParcel[]
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([courierId, plannedDate])
+  @@index([status])
+  @@index([plannedDate])
+}
+
+model TourParcel {
+  id        String   @id @default(uuid())
+  tourId    String
+  parcelId  String
+  stopOrder Int
+  createdAt DateTime @default(now())
+
+  tour   Tour   @relation(fields: [tourId], references: [id], onDelete: Cascade)
+  parcel Parcel @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+
+  @@unique([tourId, parcelId])
+  @@unique([tourId, stopOrder])
+  @@index([parcelId])
+}
+model CODCollection {
+  id             String               @id @default(uuid())
+  parcelId       String               @unique
+  parcel         Parcel               @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+  courierId      String
+  courier        User                 @relation("CODCourier", fields: [courierId], references: [id])
+  expectedAmount Int
+  collectedAmount Int
+  method         CODCollectionMethod  @default(CASH)
+  status         CODCollectionStatus  @default(COLLECTED)
+  collectedAt    DateTime             @default(now())
+  handoverId     String?
+  handover       CODHandover?         @relation(fields: [handoverId], references: [id], onDelete: SetNull)
+  notes          String?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  @@index([courierId, collectedAt])
+  @@index([status])
+  @@index([handoverId])
+}
+
+model CODHandover {
+  id                String         @id @default(uuid())
+  reference          String         @unique @default(cuid())
+  courierId          String
+  courier            User           @relation("CODHandoverCourier", fields: [courierId], references: [id])
+  receivedById       String
+  receivedBy         User           @relation("CODHandoverReceiver", fields: [receivedById], references: [id])
+  collections        CODCollection[]
+  expectedAmount     Int
+  actualAmount       Int
+  discrepancy        Int            @default(0)
+  notes              String?
+  handedOverAt      DateTime       @default(now())
+  reconciled        Boolean        @default(false)
+  reconciledAt      DateTime?
+  reconciledById    String?
+  reconciledBy      User?           @relation("CODReconciler", fields: [reconciledById], references: [id], onDelete: SetNull)
+  createdAt         DateTime       @default(now())
+
+  @@index([courierId, handedOverAt])
+  @@index([reconciled, handedOverAt])
+}
+model MessageTemplate {
+  id        String   @id @default(uuid())
+  code      String   @unique
+  name      String
+  channel   String   @default("SMS")
+  content   String
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([channel, isActive])
+}
+

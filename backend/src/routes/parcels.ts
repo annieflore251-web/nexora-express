@@ -1,4 +1,4 @@
-﻿
+
 import { Router } from "express";
 import {
   randomUUID,
@@ -18,7 +18,9 @@ import { validateUploadedPhoto } from "../middleware/upload.js";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { readFile } from "node:fs/promises";
-import { sendZomloaSms } from "../services/zomloa.js";
+import { sendSmsPro } from "../lib/smspro.js";
+import { renderMessageTemplate } from "../lib/message-templates.js";
+
 
 
 
@@ -45,6 +47,113 @@ function verifyDeliveryOtp(code: string, storedHash: string): boolean {
   );
 }
 
+
+async function notifyN8nParcelRegistered(parcel: {
+  event: "parcel.registered" | "parcel.status_changed";
+  recipientName: string;
+  recipientPhone: string;
+  deliveryZone: string | null;
+  trackingNumber: string;
+  recipientConfirmationToken?: string | null;
+  status: string;
+  previousStatus?: string;
+}): Promise<void> {
+  const webhookUrl = process.env.N8N_WEBHOOK_URL;
+  const webhookSecret = process.env.N8N_WEBHOOK_SECRET;
+
+  const frontendUrl = (process.env.FRONTEND_URL || "").replace(/\/+$/, "");
+
+if (!frontendUrl) {
+  console.warn("[n8n] FRONTEND_URL is not configured. Notification skipped.");
+  return;
+}
+
+const confirmationUrl = parcel.recipientConfirmationToken
+  ? `${frontendUrl}/recipient-confirmation/${encodeURIComponent(parcel.recipientConfirmationToken)}`
+  : null;
+
+const trackingUrl =
+  `${frontendUrl}/suivi-colis?trackingNumber=${encodeURIComponent(parcel.trackingNumber)}`;
+
+  if (!webhookUrl || !webhookSecret) {
+    console.warn("[n8n] Webhook URL or secret is not configured.");
+    return;
+  }
+
+  try {
+    const response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-nexora-secret": webhookSecret,
+      },
+      body: JSON.stringify({
+  event: parcel.event,
+  previousStatus: parcel.previousStatus,
+  recipientName: parcel.recipientName,
+  recipientPhone: parcel.recipientPhone,
+  destination: parcel.deliveryZone,
+  trackingNumber: parcel.trackingNumber,
+  recipientConfirmationToken: parcel.recipientConfirmationToken ?? null,
+  status: parcel.status,
+  confirmationUrl,
+trackingUrl,
+}),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      console.error(
+        `[n8n] Webhook failed: ${response.status} ${await response.text()}`,
+      );
+    }
+  } catch (error) {
+    console.error("[n8n] Could not send parcel notification:", error);
+  }
+}
+
+
+async function notifyN8nSealDispute(dispute: {
+  trackingNumber: string;
+  agencyId: string | null;
+  condition: "DAMAGED" | "MISSING";
+}): Promise<void> {
+  const webhookUrl = process.env.N8N_WEBHOOK_URL;
+  const webhookSecret = process.env.N8N_WEBHOOK_SECRET;
+
+  if (!webhookUrl || !webhookSecret) {
+    console.warn("[n8n] Seal dispute alert skipped: webhook not configured.");
+    return;
+  }
+
+  try {
+    const response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-nexora-secret": webhookSecret,
+      },
+      body: JSON.stringify({
+        event: "parcel.seal_dispute",
+        trackingNumber: dispute.trackingNumber,
+        agencyId: dispute.agencyId,
+        sealCondition: dispute.condition,
+        message: "Litige ouvert : scellé endommagé ou absent. Remise suspendue.",
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (!response.ok) {
+      console.error(
+        `[n8n] Seal dispute alert failed: ${response.status} ${await response.text()}`,
+      );
+    } else {
+      console.log("[n8n] Seal dispute event accepted:", dispute.trackingNumber);
+    }
+  } catch (error) {
+    console.error("[n8n] Could not send seal dispute alert:", error);
+  }
+}
 // Register a parcel
 router.post(
   "/",
@@ -224,6 +333,16 @@ isCashOnDelivery,
   details: `Colis enregistrÃ© avec le numÃ©ro de suivi ${parcel.trackingNumber}.`,
 });
 
+await notifyN8nParcelRegistered({
+  event: "parcel.registered",
+  recipientName: parcel.recipientName,
+  recipientPhone: parcel.recipientPhone,
+  deliveryZone: parcel.deliveryZone,
+  trackingNumber: parcel.trackingNumber,
+  recipientConfirmationToken: parcel.recipientConfirmationToken,
+  status: parcel.status,
+});
+
       res.status(201).json({
         success: true,
         message: "Colis enregistrÃ© avec succÃ¨s.",
@@ -252,65 +371,245 @@ router.get(
       if (user.role === "PARTNER" && !user.agencyId) {
         res.status(403).json({
           success: false,
-          message: "Ce compte partenaire n'est associÃ© Ã  aucune agence.",
+          message: "Ce compte partenaire n'est associé à aucune agence.",
         });
         return;
       }
+
       const rawPage = Number(req.query.page ?? 1);
-const rawLimit = Number(req.query.limit ?? 20);
+      const rawLimit = Number(req.query.limit ?? 20);
 
-if (
-  !Number.isInteger(rawPage) ||
-  rawPage < 1 ||
-  !Number.isInteger(rawLimit) ||
-  rawLimit < 1 ||
-  rawLimit > 100
-) {
-  res.status(400).json({
-    success: false,
-    message: "La page doit Ãªtre positive et la limite comprise entre 1 et 100.",
-  });
-  return;
+      if (
+        !Number.isInteger(rawPage) ||
+        rawPage < 1 ||
+        !Number.isInteger(rawLimit) ||
+        rawLimit < 1 ||
+        rawLimit > 100
+      ) {
+        res.status(400).json({
+          success: false,
+          message: "La page doit être positive et la limite comprise entre 1 et 100.",
+        });
+        return;
+      }
+
+      const skip = (rawPage - 1) * rawLimit;
+      const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
+      const agencyId = typeof req.query.agencyId === "string" ? req.query.agencyId.trim() : "";
+      const courierId = typeof req.query.courierId === "string" ? req.query.courierId.trim() : "";
+      const zone = typeof req.query.zone === "string" ? req.query.zone.trim() : "";
+      const recipientName = typeof req.query.recipientName === "string" ? req.query.recipientName.trim() : "";
+      const searchTerm =
+  typeof req.query.search === "string" ? req.query.search.trim() : "";
+      const fromDateRaw = typeof req.query.fromDate === "string" ? req.query.fromDate : "";
+      const toDateRaw = typeof req.query.toDate === "string" ? req.query.toDate : "";
+
+      const validStatuses = [
+        "RECEIVED",
+        "REGISTERED",
+        "AWAITING_DELIVERY",
+        "OUT_FOR_DELIVERY",
+        "DELIVERED",
+        "DELIVERY_FAILED",
+        "RETURNED",
+      ] as const;
+
+      if (status && !validStatuses.includes(status as (typeof validStatuses)[number])) {
+        res.status(400).json({
+          success: false,
+          message: "Le statut de colis est invalide.",
+        });
+        return;
+      }
+
+      const dateFilter: { gte?: Date; lte?: Date } = {};
+
+      if (fromDateRaw) {
+        const fromDate = new Date(fromDateRaw);
+        if (Number.isNaN(fromDate.getTime())) {
+          res.status(400).json({
+            success: false,
+            message: "La date de début est invalide.",
+          });
+          return;
+        }
+        dateFilter.gte = fromDate;
+      }
+
+      if (toDateRaw) {
+        const toDate = new Date(toDateRaw);
+        if (Number.isNaN(toDate.getTime())) {
+          res.status(400).json({
+            success: false,
+            message: "La date de fin est invalide.",
+          });
+          return;
+        }
+        toDate.setHours(23, 59, 59, 999);
+        dateFilter.lte = toDate;
+      }
+
+      const where: {
+        assignedCourierId?: string;
+        agencyId?: string;
+        status?: (typeof validStatuses)[number];
+        deliveryZone?: { contains: string; mode: "insensitive" };
+        recipientName?: { contains: string; mode: "insensitive" };
+        createdAt?: { gte?: Date; lte?: Date };
+        trackingNumber?: { contains: string; mode: "insensitive" };
+OR?: Array<
+  | { recipientName: { contains: string; mode: "insensitive" } }
+  | { trackingNumber: { contains: string; mode: "insensitive" } }
+>;
+      } = {};
+
+      if (user.role === "COURIER") {
+        where.assignedCourierId = user.userId;
+      } else if (user.role === "PARTNER") {
+        where.agencyId = user.agencyId!;
+      }
+
+      if (status) where.status = status as (typeof validStatuses)[number];
+      // Keep partner and courier access restricted to their own records.
+      if (agencyId && user.role !== "PARTNER") {
+        where.agencyId = agencyId;
+      }
+
+      if (courierId && user.role !== "COURIER") {
+        where.assignedCourierId = courierId;
+      }
+      if (zone) where.deliveryZone = { contains: zone, mode: "insensitive" };
+      if (recipientName) where.recipientName = { contains: recipientName, mode: "insensitive" };
+      if (searchTerm) {
+  where.OR = [
+    { recipientName: { contains: searchTerm, mode: "insensitive" } },
+    { trackingNumber: { contains: searchTerm, mode: "insensitive" } },
+  ];
 }
-
-const skip = (rawPage - 1) * rawLimit;
-
-const where =
-  user.role === "COURIER"
-    ? { assignedCourierId: user.userId }
-    : user.role === "PARTNER"
-      ? { agencyId: user.agencyId! }
-      : {};
+      if (Object.keys(dateFilter).length > 0) where.createdAt = dateFilter;
 
       const [parcels, total] = await prisma.$transaction([
-  prisma.parcel.findMany({
-    where,
-    skip,
-    take: rawLimit,
-    orderBy: { createdAt: "desc" },
-    include: {
-      assignedCourier: {
-        select: {
-          id: true,
-          fullName: true,
-          phone: true,
-        },
-      },
-    },
-  }),
-  prisma.parcel.count({ where }),
-]);
+        prisma.parcel.findMany({
+          where,
+          skip,
+          take: rawLimit,
+          orderBy: { createdAt: "desc" },
+          include: {
+            assignedCourier: {
+              select: {
+                id: true,
+                fullName: true,
+                phone: true,
+              },
+            },
+            agency: {
+              select: {
+                id: true,
+                name: true,
+                code: true,
+                city: true,
+              },
+            },
+          },
+        }),
+        prisma.parcel.count({ where }),
+      ]);
 
-     res.status(200).json({
-  success: true,
-  page: rawPage,
-  limit: rawLimit,
-  total,
-  totalPages: Math.ceil(total / rawLimit),
-  parcels,
-});
+      res.status(200).json({
+        success: true,
+        page: rawPage,
+        limit: rawLimit,
+        total,
+        totalPages: Math.ceil(total / rawLimit),
+        filters: {
+          status,
+          agencyId,
+          courierId,
+          zone,
+          recipientName,
+          fromDate: fromDateRaw,
+          toDate: toDateRaw,
+        },
+        parcels,
+      });
     } catch (error) {
-      console.error("Ã‰chec de la rÃ©cupÃ©ration des colis :", error);
+      console.error("Échec de la récupération des colis :", error);
+      res.status(500).json({
+        success: false,
+        message: "Une erreur inattendue est survenue.",
+      });
+    }
+  }
+);
+
+router.get(
+  "/unclaimed/upcoming",
+  authenticate,
+  authorize("ADMIN", "COORDINATOR"),
+  async (_req, res) => {
+    try {
+      const now = new Date();
+      const alertLimit = new Date(now);
+      alertLimit.setDate(alertLimit.getDate() + 2);
+
+      const parcels = await prisma.parcel.findMany({
+        where: {
+          unclaimedAt: { not: null },
+          status: { notIn: ["DELIVERED", "RETURNED"] },
+          agency: {
+            is: {
+              holdingPeriodDays: { not: null, gt: 0 },
+            },
+          },
+        },
+        include: {
+          agency: {
+            select: {
+              id: true,
+              name: true,
+              holdingPeriodDays: true,
+            },
+          },
+        },
+        orderBy: { unclaimedAt: "asc" },
+      });
+
+      const upcomingParcels = parcels
+        .map((parcel) => {
+          const holdingPeriodDays = parcel.agency?.holdingPeriodDays;
+
+          if (!parcel.unclaimedAt || !holdingPeriodDays) {
+            return null;
+          }
+
+          const returnEligibleAt = new Date(parcel.unclaimedAt);
+          returnEligibleAt.setDate(
+            returnEligibleAt.getDate() + holdingPeriodDays
+          );
+
+          if (returnEligibleAt <= now || returnEligibleAt > alertLimit) {
+            return null;
+          }
+
+          return {
+            ...parcel,
+            returnEligibleAt,
+            daysRemaining: Math.ceil(
+              (returnEligibleAt.getTime() - now.getTime()) /
+                (1000 * 60 * 60 * 24)
+            ),
+          };
+        })
+        .filter((parcel) => parcel !== null);
+
+      res.status(200).json({
+        success: true,
+        alertDays: 2,
+        count: upcomingParcels.length,
+        parcels: upcomingParcels,
+      });
+    } catch (error) {
+      console.error("Erreur lors de la récupération des colis bientôt expirés :", error);
       res.status(500).json({
         success: false,
         message: "Une erreur inattendue est survenue.",
@@ -321,6 +620,7 @@ const where =
 
 
 router.get(
+
   "/unclaimed/overdue",
   authenticate,
   authorize("ADMIN", "COORDINATOR"),
@@ -402,88 +702,7 @@ router.get(
     }
   }
 );
-router.get(
-  "/unclaimed/overdue",
-  authenticate,
-  authorize("ADMIN", "COORDINATOR"),
-  async (_req, res) => {
-    try {
-      const now = new Date();
 
-      const parcels = await prisma.parcel.findMany({
-        where: {
-          unclaimedAt: { not: null },
-          status: { notIn: ["DELIVERED", "RETURNED"] },
-          agency: {
-            is: {
-              holdingPeriodDays: { not: null, gt: 0 },
-            },
-          },
-        },
-        include: {
-          agency: {
-            select: {
-              id: true,
-              name: true,
-              holdingPeriodDays: true,
-            },
-          },
-        },
-        orderBy: { unclaimedAt: "asc" },
-      });
-
-      const overdueParcels = parcels
-        .map((parcel) => {
-          const unclaimedAt = parcel.unclaimedAt;
-          const holdingPeriodDays = parcel.agency?.holdingPeriodDays;
-
-          if (
-            !unclaimedAt ||
-            holdingPeriodDays == null ||
-            holdingPeriodDays < 1
-          ) {
-            return null;
-          }
-
-          const returnEligibleAt = new Date(unclaimedAt);
-          returnEligibleAt.setDate(
-            returnEligibleAt.getDate() + holdingPeriodDays
-          );
-
-          if (returnEligibleAt > now) {
-            return null;
-          }
-
-          return {
-            ...parcel,
-            returnEligibleAt,
-            daysOverdue: Math.floor(
-              (now.getTime() - returnEligibleAt.getTime()) /
-                (1000 * 60 * 60 * 24)
-            ),
-          };
-        })
-        .filter((parcel) => parcel !== null);
-
-      res.status(200).json({
-        success: true,
-        total: overdueParcels.length,
-        parcels: overdueParcels,
-        message:
-          "Le retour de ces colis doit être traité avec une décharge signée.",
-      });
-    } catch (error) {
-      console.error(
-        "Erreur lors de la récupération des colis non réclamés en retard :",
-        error
-      );
-      res.status(500).json({
-        success: false,
-        message: "Une erreur inattendue est survenue.",
-      });
-    }
-  }
-);
 // View a parcel by internal ID
 router.get(
   "/:id",
@@ -578,6 +797,10 @@ const allowedTransitions: Record<string, string[]> = {
  * Request a delivery OTP.
  * Only the assigned courier can request it.
  */
+/**
+ * Request a delivery OTP.
+ * Only the assigned courier can request it.
+ */
 router.post(
   "/:id/delivery-otp",
   authenticate,
@@ -590,6 +813,14 @@ router.post(
         res.status(400).json({
           success: false,
           message: "Identifiant de colis invalide.",
+        });
+        return;
+      }
+
+      if (!process.env.SMSPRO_API_KEY || !process.env.SMSPRO_SENDER_ID) {
+        res.status(503).json({
+          success: false,
+          message: "Le service SMS n'est pas encore configuré.",
         });
         return;
       }
@@ -610,23 +841,34 @@ router.post(
         res.status(404).json({
           success: false,
           message:
-            "Colis introuvable, non attribuÃ© Ã  ce coursier ou non en cours de livraison.",
+            "Colis introuvable, non attribué à ce coursier ou non en cours de livraison.",
+        });
+        return;
+      }
+
+      if (!parcel.recipientPhone) {
+        res.status(400).json({
+          success: false,
+          message: "Le numéro du destinataire est manquant.",
         });
         return;
       }
 
       const now = new Date();
 
-      // Expire previous unverified OTPs for this parcel.
+      // Invalider les anciens codes non vérifiés.
       await prisma.deliveryOtp.updateMany({
         where: {
           parcelId: parcel.id,
           verifiedAt: null,
           expiresAt: { gt: now },
         },
-        data: { expiresAt: now },
+        data: {
+          expiresAt: now,
+        },
       });
 
+      // Générer un nouveau code valable 5 minutes.
       const code = generateDeliveryOtp();
       const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
 
@@ -638,33 +880,41 @@ router.post(
         },
       });
 
-      const smsMessage =
-        `NEXORA EXPRESS : votre code de confirmation de livraison est ${code}. ` +
-        "Il expire dans 5 minutes. Ne le partagez qu'au moment de la remise du colis.";
-
       try {
-        await sendZomloaSms(parcel.recipientPhone, smsMessage);
-      } catch {
+        const fallbackMessage =
+          `NEXORA EXPRESS : votre code de confirmation de livraison est ${code}. Il expire dans 5 minutes. Ne le partagez avec personne.`;
+
+        const message = await renderMessageTemplate(
+          "DELIVERY_OTP",
+          { code },
+          fallbackMessage,
+        );
+
+        await sendSmsPro(parcel.recipientPhone, message);
+      } catch (smsError) {
+        // Invalider le code si le SMS n'a pas été accepté.
         await prisma.deliveryOtp.update({
           where: { id: otp.id },
           data: { expiresAt: new Date() },
         });
 
+        console.error("Échec de l'envoi SMSPro :", smsError);
+
         res.status(502).json({
           success: false,
-          message:
-            "Le SMS n'a pas pu Ãªtre soumis. VÃ©rifiez le numÃ©ro ou rÃ©essayez.",
+          message: "Impossible d'envoyer le code SMS. Veuillez réessayer.",
         });
         return;
       }
 
       res.status(200).json({
         success: true,
-        message: "Code soumis Ã  Zomloa pour envoi au destinataire.",
+        message: "Le code de confirmation a été envoyé au destinataire.",
         expiresAt,
       });
     } catch (error) {
-      console.error("Erreur lors de la demande du code de livraison.");
+      console.error("Erreur lors de la demande du code de livraison :", error);
+
       res.status(500).json({
         success: false,
         message: "Une erreur inattendue est survenue.",
@@ -779,6 +1029,135 @@ router.post(
 );
 
 
+
+// Scan a parcel QR code before starting its delivery
+router.post(
+  "/scan",
+  authenticate,
+  authorize("COURIER"),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const { trackingNumber } = req.body as {
+        trackingNumber?: string;
+      };
+
+      if (
+        typeof trackingNumber !== "string" ||
+        !trackingNumber.trim()
+      ) {
+        res.status(400).json({
+          success: false,
+          message: "Un numéro de suivi valide est requis.",
+        });
+        return;
+      }
+
+      const courierId = req.user!.userId;
+      const normalizedTrackingNumber = trackingNumber.trim();
+
+      const parcel = await prisma.parcel.findUnique({
+        where: { trackingNumber: normalizedTrackingNumber },
+      });
+
+      if (!parcel || parcel.assignedCourierId !== courierId) {
+        res.status(404).json({
+          success: false,
+          message: "Colis introuvable ou non affecté à votre compte.",
+        });
+        return;
+      }
+
+      if (parcel.status !== "AWAITING_DELIVERY") {
+        res.status(409).json({
+          success: false,
+          message: "Ce colis ne peut pas être chargé dans son état actuel.",
+        });
+        return;
+      }
+
+      if (!parcel.recipientConfirmedAt) {
+        res.status(400).json({
+          success: false,
+          message: "Le destinataire doit confirmer les informations de livraison avant le chargement.",
+        });
+        return;
+      }
+
+      const updatedParcel = await prisma.$transaction(async (tx) => {
+        const updateResult = await tx.parcel.updateMany({
+          where: {
+            id: parcel.id,
+            status: "AWAITING_DELIVERY",
+            assignedCourierId: courierId,
+          },
+          data: {
+            status: "OUT_FOR_DELIVERY",
+          },
+        });
+
+        if (updateResult.count === 0) {
+          return null;
+        }
+
+        const updated = await tx.parcel.findUniqueOrThrow({
+          where: { id: parcel.id },
+        });
+
+        await tx.parcelStatusHistory.create({
+          data: {
+            parcelId: parcel.id,
+            status: "OUT_FOR_DELIVERY",
+            note: "Colis chargé après scan QR par le coursier.",
+            changedById: courierId,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            userId: courierId,
+            action: "PARCEL_QR_SCANNED",
+            entity: "Parcel",
+            entityId: parcel.id,
+            details: `Chargement confirmé par scan QR : ${parcel.trackingNumber}.`,
+          },
+        });
+
+        return updated;
+      });
+
+      if (!updatedParcel) {
+        res.status(409).json({
+          success: false,
+          message: "Le colis a déjà été modifié. Actualisez votre tournée.",
+        });
+        return;
+      }
+
+      await notifyN8nParcelRegistered({
+        event: "parcel.status_changed",
+        previousStatus: parcel.status,
+        recipientName: updatedParcel.recipientName,
+        recipientPhone: updatedParcel.recipientPhone,
+        deliveryZone: updatedParcel.deliveryZone,
+        trackingNumber: updatedParcel.trackingNumber,
+        status: updatedParcel.status,
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Scan QR réussi. Le colis est maintenant en cours de livraison.",
+        parcel: updatedParcel,
+      });
+    } catch (error) {
+      console.error("Échec du scan QR du colis :", error);
+      res.status(500).json({
+        success: false,
+        message: "Une erreur inattendue est survenue.",
+      });
+    }
+  }
+);
+
 // Update parcel status
 router.patch(
   "/:id/status",
@@ -883,8 +1262,15 @@ const parcel = await prisma.parcel.findFirst({
       
 const isCourier = req.user!.role === "COURIER";
 
+if (isCourier && status === "OUT_FOR_DELIVERY") {
+  res.status(403).json({
+    success: false,
+    message: "Le chargement du colis doit être confirmé par scan QR depuis votre tournée.",
+  });
+  return;
+}
+
 const courierAllowedStatuses = [
-  "OUT_FOR_DELIVERY",
   "DELIVERED",
   "DELIVERY_FAILED",
 ];
@@ -897,7 +1283,33 @@ if (isCourier && !courierAllowedStatuses.includes(status)) {
   return;
 }
 
+if (status === "DELIVERED" &&
+    parcel.sealDisputeOpenedAt &&
+    !parcel.sealDisputeResolvedAt) {
+  res.status(409).json({
+    success: false,
+    message: "Livraison suspendue : un litige concernant le scellé doit être résolu par l'agence.",
+  });
+  return;
+}
 if (status === "DELIVERED") {
+  if (parcel.sealNumber) {
+    const inspectionPhoto = await prisma.parcelPhoto.findFirst({
+      where: {
+        parcelId: parcel.id,
+        purpose: "DELIVERY_SEAL_INSPECTION",
+      },
+      select: { id: true },
+    });
+
+    if (!parcel.sealInspectedAt || !inspectionPhoto || !parcel.sealRemovedAt) {
+      res.status(400).json({
+        success: false,
+        message: "Inspectez le scellé, enregistrez sa photo et confirmez son retrait avant de valider la livraison.",
+      });
+      return;
+    }
+  }
   const now = new Date();
 
   
@@ -958,13 +1370,12 @@ const updatedParcel = await prisma.$transaction(async (tx) => {
         | "DELIVERED"
         | "DELIVERY_FAILED"
         | "RETURNED",
-      ...(status === "DELIVERED"
-        ? {
-            deliveredAt: new Date(),
-            deliveredToName: deliveredToName!.trim(),
-            deliveryProofNote: deliveryProofNote?.trim() || null,
-          }
-        : {}),
+      ...(status === "DELIVERED" ? {
+  deliveredAt: new Date(),
+  deliveredToName: deliveredToName!.trim(),
+  deliveryProofNote: deliveryProofNote?.trim() || null,
+  ratingToken: randomUUID()
+} : {}),
     },
   });
 
@@ -996,6 +1407,19 @@ const updatedParcel = await prisma.$transaction(async (tx) => {
       (await tx.deliveryAttempt.count({
         where: { parcelId: id },
       })) + 1;
+
+      const rescheduleToken = randomUUID();
+const rescheduleTokenExpiry = new Date(
+  Date.now() + 48 * 60 * 60 * 1000
+);
+
+await tx.parcel.update({
+  where: { id },
+  data: {
+    rescheduleToken,
+    rescheduleTokenExpiry,
+  },
+});
 
     await tx.deliveryAttempt.create({
       data: {
@@ -1032,6 +1456,15 @@ if (!updatedParcel) {
   });
   return;
 }
+await notifyN8nParcelRegistered({
+  event: "parcel.status_changed",
+  previousStatus: parcel.status,
+  recipientName: updatedParcel.recipientName,
+  recipientPhone: updatedParcel.recipientPhone,
+  deliveryZone: updatedParcel.deliveryZone,
+  trackingNumber: updatedParcel.trackingNumber,
+  status: updatedParcel.status,
+});
 
       res.status(200).json({
         success: true,
@@ -1668,13 +2101,20 @@ router.post(
 
       const parcel = await prisma.parcel.findFirst({
         where: {
-          id,
-          ...(user.role === "COURIER"
-            ? { assignedCourierId: user.userId }
-            : {}),
-        },
+  id,
+  ...(user.role === "COURIER"
+    ? { assignedCourierId: user.userId }
+    : {}),
+  ...(user.role === "PARTNER"
+    ? { agencyId: user.agencyId ?? "__NO_AGENCY__" }
+    : {}),
+},
         
-        select: { id: true },
+       select: {
+  id: true,
+  status: true,
+  sealNumber: true,
+},
       });
       
 
@@ -1720,10 +2160,77 @@ if (!isValidImage) {
          
 const uploadedFile = req.file;
 const photoUrl = `/uploads/parcels/${path.basename(uploadedFile.filename)}`;
-const purpose =
-  req.body?.purpose === "RETURN_DISCHARGE"
-    ? "RETURN_DISCHARGE"
-    : "DELIVERY_PROOF";
+const allowedPurposes = [
+  "RETURN_DISCHARGE",
+  "DELIVERY_PROOF",
+  "DELIVERY_SEAL_INSPECTION",
+  "DELIVERY_SIGNATURE",
+] as const;
+
+const requestedPurpose = req.body?.purpose;
+
+if (
+  requestedPurpose !== undefined &&
+  !allowedPurposes.includes(requestedPurpose)
+) {
+  await fs.unlink(uploadedFile.path);
+  res.status(400).json({
+    success: false,
+    message: "Le type de preuve demandé est invalide.",
+  });
+  return;
+}
+
+const purpose = requestedPurpose ?? "DELIVERY_PROOF";
+// Destination seal inspection and recipient signature
+// can only be submitted by the assigned courier during delivery.
+if (
+  purpose === "DELIVERY_SEAL_INSPECTION" ||
+  purpose === "DELIVERY_SIGNATURE"
+) {
+  if (user.role !== "COURIER") {
+    await fs.unlink(uploadedFile.path);
+    res.status(403).json({
+      success: false,
+      message: "Seul le coursier assigné peut enregistrer cette preuve.",
+    });
+    return;
+  }
+
+  if (parcel.status !== "OUT_FOR_DELIVERY") {
+    await fs.unlink(uploadedFile.path);
+    res.status(400).json({
+      success: false,
+      message: "Le colis doit être en cours de livraison.",
+    });
+    return;
+  }
+}
+
+// Validate the seal inspection details.
+if (purpose === "DELIVERY_SEAL_INSPECTION") {
+  const condition = req.body?.sealConditionAtDelivery;
+
+  const validConditions = ["INTACT", "DAMAGED", "MISSING"];
+
+  if (!validConditions.includes(condition)) {
+    await fs.unlink(uploadedFile.path);
+    res.status(400).json({
+      success: false,
+      message: "Veuillez préciser l'état du scellé : intact, endommagé ou absent.",
+    });
+    return;
+  }
+
+  if (!parcel.sealNumber) {
+    await fs.unlink(uploadedFile.path);
+    res.status(400).json({
+      success: false,
+      message: "Aucun numéro de scellé n'est enregistré pour ce colis.",
+    });
+    return;
+  }
+}
 
 if (
   purpose === "RETURN_DISCHARGE" &&
@@ -1826,6 +2333,77 @@ const result = await prisma.$transaction(async (tx) => {
         : "Preuve de décharge signée enregistrée après expiration du délai de garde.",
     },
   });
+    // Save destination seal inspection before the seal is removed.
+  if (purpose === "DELIVERY_SEAL_INSPECTION") {
+    const updated = await tx.parcel.updateMany({
+      where: {
+        id,
+        status: "OUT_FOR_DELIVERY",
+        assignedCourierId: user.userId,
+      },
+      data: {
+        sealConditionAtDelivery: req.body.sealConditionAtDelivery,
+        sealInspectedAt: new Date(),
+        sealRemovedAt: null,
+      },
+    });
+
+    if (updated.count !== 1) {
+      return { error: "INVALID_SEAL_INSPECTION" as const };
+    }
+
+    const photo = await tx.parcelPhoto.create({
+      data: {
+        parcelId: id,
+        url: photoUrl,
+        purpose: "DELIVERY_SEAL_INSPECTION",
+      },
+    });
+
+    
+    const condition = req.body.sealConditionAtDelivery;
+
+    if (condition === "DAMAGED" || condition === "MISSING") {
+      const disputeParcel = await tx.parcel.findUnique({
+        where: { id },
+        select: { trackingNumber: true, agencyId: true },
+      });
+
+      if (!disputeParcel) {
+        return { error: "INVALID_SEAL_INSPECTION" as const };
+      }
+
+      await tx.parcel.update({
+        where: { id },
+        data: {
+          sealDisputeOpenedAt: new Date(),
+          sealDisputeReason: condition,
+          sealDisputeResolvedAt: null,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId: user.userId,
+          action: "PARCEL_SEAL_DISPUTE_OPENED",
+          entity: "Parcel",
+          entityId: id,
+          details: `Litige ouvert automatiquement : scellé ${condition === "DAMAGED" ? "endommagé" : "absent"} à destination.`,
+        },
+      });
+
+      return {
+        photo,
+        sealDispute: {
+          trackingNumber: disputeParcel.trackingNumber,
+          agencyId: disputeParcel.agencyId,
+          condition,
+        },
+      };
+    }
+
+    return { photo };
+  }
 
   return { photo };
 }
@@ -1838,16 +2416,26 @@ const result = await prisma.$transaction(async (tx) => {
 
 if ("error" in result) {
   await fs.unlink(uploadedFile.path);
-  res.status(result.error === "INVALID_RETURN" ? 400 : 409).json({
+
+  const isInvalidReturn = result.error === "INVALID_RETURN";
+  const isInvalidSealInspection =
+    result.error === "INVALID_SEAL_INSPECTION";
+
+  res.status(isInvalidReturn ? 400 : 409).json({
     success: false,
-    message:
-      result.error === "INVALID_RETURN"
-        ? "Le choix de retour à l'agence doit être enregistré avant la décharge."
+    message: isInvalidReturn
+      ? "Le choix de retour à l'agence doit être enregistré avant la décharge."
+      : isInvalidSealInspection
+        ? "L'inspection du scellé n'a pas pu être enregistrée. Vérifiez le statut et l'affectation du colis."
         : "Le colis n'est pas en attente de retour. Vérifiez son statut.",
   });
+
   return;
 }
 
+if ("sealDispute" in result && result.sealDispute) {
+  await notifyN8nSealDispute(result.sealDispute);
+}
 const photo = result.photo;
 
 if (purpose === "DELIVERY_PROOF") {
@@ -1860,6 +2448,7 @@ if (purpose === "DELIVERY_PROOF") {
   });
 }
 
+
 res.status(201).json({
   success: true,
   message:
@@ -1871,6 +2460,7 @@ res.status(201).json({
     url: `/api/parcels/photos/${photo.id}/file`,
   },
 });
+
 
         
 } catch (uploadError) {
@@ -1994,20 +2584,21 @@ router.get(
         where: {
           trackingNumber: trackingNumber.trim(),
         },
-        select: {
-          trackingNumber: true,
-          status: true,
-          receivedAt: true,
-          deliveredAt: true,
-          createdAt: true,
-          statusHistory: {
-            orderBy: { changedAt: "asc" },
-            select: {
-              status: true,
-              changedAt: true,
-            },
-          },
-        },
+     select: {
+  trackingNumber: true,
+  status: true,
+  receivedAt: true,
+  deliveredAt: true,
+  createdAt: true,
+  deliveryZone: true,
+  statusHistory: {
+    orderBy: { changedAt: "asc" },
+    select: {
+      status: true,
+      changedAt: true,
+    },
+  },
+},
       });
 
       if (!parcel) {
@@ -2020,10 +2611,20 @@ router.get(
 
       res.setHeader("Cache-Control", "no-store");
 
-      res.status(200).json({
-        success: true,
-        tracking: parcel,
-      });
+     
+
+res.status(200).json({
+  success: true,
+  tracking: {
+    trackingNumber: parcel.trackingNumber,
+    status: parcel.status,
+    receivedAt: parcel.receivedAt,
+    deliveredAt: parcel.deliveredAt,
+    createdAt: parcel.createdAt,
+    deliveryZone: parcel.deliveryZone,
+    statusHistory: parcel.statusHistory,
+  },
+});
     } catch (error) {
       console.error(
         "Erreur lors du suivi public du colis :",
@@ -2037,10 +2638,87 @@ router.get(
     }
   }
 );
+
+// Public access to delivery proof photos only
+router.get(
+  "/tracking/photos/:photoId",
+  async (req, res) => {
+    try {
+      const photoId = req.params.photoId;
+
+      if (typeof photoId !== "string" || !photoId.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "Identifiant de photo invalide.",
+        });
+      }
+
+      const photo = await prisma.parcelPhoto.findFirst({
+        where: {
+          id: photoId,
+          purpose: "DELIVERY_PROOF",
+          url: {
+            startsWith: "/uploads/parcels/",
+          },
+        },
+        select: {
+          url: true,
+        },
+      });
+
+      if (!photo) {
+        return res.status(404).json({
+          success: false,
+          message: "Preuve de livraison introuvable.",
+        });
+      }
+
+      const filename = path.basename(photo.url);
+      const filePath = path.resolve("uploads", "parcels", filename);
+      const file = await fs.readFile(filePath);
+
+      const extension = path.extname(filename).toLowerCase();
+
+      const contentTypes: Record<string, string> = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+      };
+
+      const contentType = contentTypes[extension];
+
+      if (!contentType) {
+        return res.status(404).json({
+          success: false,
+          message: "Format de photo non pris en charge.",
+        });
+      }
+
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(200).send(file);
+    } catch (error) {
+      console.error("Public delivery proof error:", error);
+
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return res.status(404).json({
+          success: false,
+          message: "Fichier photo introuvable.",
+        });
+      }
+
+      return res.status(500).json({
+        success: false,
+        message: "Une erreur inattendue est survenue.",
+      });
+    }
+  },
+);
 router.get(
   "/photos/:photoId/file",
   authenticate,
-  authorize("ADMIN", "COORDINATOR", "COURIER"),
+  authorize("ADMIN", "COORDINATOR", "COURIER", "PARTNER"),
   async (req: AuthenticatedRequest, res) => {
     try {
       const photoId = req.params.photoId;
@@ -2055,14 +2733,17 @@ router.get(
       }
 
       const photo = await prisma.parcelPhoto.findFirst({
-        where: {
-          id: photoId,
-          url: { startsWith: "/uploads/parcels/" },
-          parcel:
-            user.role === "COURIER"
-              ? { assignedCourierId: user.userId }
-              : {},
-        },
+       where: {
+  id: photoId,
+  url: { startsWith: "/uploads/parcels/" },
+  ...(user.role === "PARTNER" ? { purpose: "SEAL_PROOF" } : {}),
+  parcel:
+    user.role === "COURIER"
+      ? { assignedCourierId: user.userId }
+      : user.role === "PARTNER"
+        ? { agencyId: user.agencyId ?? "__NO_AGENCY__" }
+        : {},
+},
         
         select: {
           url: true,
@@ -2121,5 +2802,270 @@ router.get(
   }
 );
 
+// Register parcel seal number and photo
+router.post(
+  "/:id/seal",
+  authenticate,
+  authorize("ADMIN", "COORDINATOR", "PARTNER"),
+  async (req, res) => {
+    const id = String(req.params.id);
+    const user = (req as AuthenticatedRequest).user!;
+
+    parcelPhotoUpload.single("photo")(req, res, async (error) => {
+      if (error) {
+        res.status(400).json({
+          success: false,
+          message: error.message || "Échec du téléversement de la photo.",
+        });
+        return;
+      }
+
+      const uploadedFile = req.file;
+
+      try {
+        if (!uploadedFile) {
+          res.status(400).json({
+            success: false,
+            message: "La photo du scellé est obligatoire.",
+          });
+          return;
+        }
+
+        const sealNumber =
+          typeof req.body.sealNumber === "string"
+            ? req.body.sealNumber.trim()
+            : "";
+
+        if (!sealNumber) {
+          await fs.unlink(uploadedFile.path);
+          res.status(400).json({
+            success: false,
+            message: "Le numéro du scellé est obligatoire.",
+          });
+          return;
+        }
+
+        const validImage = await validateUploadedPhoto(uploadedFile.path);
+
+        if (!validImage) {
+          await fs.unlink(uploadedFile.path);
+          res.status(400).json({
+            success: false,
+            message: "La photo du scellé est invalide.",
+          });
+          return;
+        }
+
+        const parcel = await prisma.parcel.findFirst({
+          where: {
+            id,
+            ...(user.role === "PARTNER"
+              ? { agencyId: user.agencyId ?? "__NO_AGENCY__" }
+              : {}),
+          },
+          select: {
+            id: true,
+            status: true,
+          },
+        });
+
+        if (!parcel) {
+          await fs.unlink(uploadedFile.path);
+          res.status(404).json({
+            success: false,
+            message: "Colis introuvable ou accès non autorisé.",
+          });
+          return;
+        }
+
+        if (!["RECEIVED", "REGISTERED"].includes(parcel.status)) {
+          await fs.unlink(uploadedFile.path);
+          res.status(400).json({
+            success: false,
+            message: "Le scellé ne peut être enregistré qu'à la réception du colis.",
+          });
+          return;
+        }
+
+        const photoUrl = `/uploads/parcels/${path.basename(uploadedFile.filename)}`;
+
+        await prisma.$transaction(async (tx) => {
+          await tx.parcel.update({
+            where: { id },
+            data: { sealNumber },
+          });
+
+          await tx.parcelPhoto.create({
+            data: {
+              parcelId: id,
+              url: photoUrl,
+              purpose: "SEAL_PROOF",
+            },
+          });
+        });
+
+        await recordAuditLog({
+          userId: user.userId,
+          action: "PARCEL_SEAL_REGISTERED",
+          entity: "Parcel",
+          entityId: id,
+          details: `Scellé enregistré : ${sealNumber}`,
+        });
+
+    
+
+        res.status(201).json({
+          success: true,
+          message: "Scellé enregistré avec succès.",
+          data: {
+            parcelId: id,
+            sealNumber,
+            photoUrl,
+          },
+        });
+      } catch (error) {
+        if (uploadedFile) {
+  await fs.unlink(uploadedFile.path).catch(() => undefined);
+}
+        console.error("Erreur enregistrement scellé:", error);
+
+        res.status(500).json({
+          success: false,
+          message: "Impossible d'enregistrer le scellé.",
+        });
+      }
+    });
+  }
+);
+
+// Confirm destination seal removal after inspection.
+router.patch(
+  "/:id/seal-removal",
+  authenticate,
+  authorize("COURIER"),
+  async (req: AuthenticatedRequest, res) => {
+    const id = String(req.params.id);
+    const user = req.user!;
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const parcel = await tx.parcel.findFirst({
+          where: {
+            id,
+            assignedCourierId: user.userId,
+            status: "OUT_FOR_DELIVERY",
+          },
+          select: {
+            id: true,
+            sealInspectedAt: true,
+            sealRemovedAt: true,
+            sealConditionAtDelivery: true,
+            sealDisputeOpenedAt: true,
+            sealDisputeResolvedAt: true,
+          },
+        });
+
+        if (!parcel) {
+          return { error: "INVALID_PARCEL" as const };
+        }
+
+        if (!parcel.sealInspectedAt) {
+          return { error: "INSPECTION_REQUIRED" as const };
+        }
+
+        if (parcel.sealRemovedAt) {
+          return { error: "ALREADY_REMOVED" as const };
+        }
+        if (
+          parcel.sealDisputeOpenedAt && !parcel.sealDisputeResolvedAt ||
+          parcel.sealConditionAtDelivery !== "INTACT" &&
+          !parcel.sealDisputeResolvedAt
+        ) {
+          return { error: "SEAL_DISPUTE" as const };
+        }
+
+        const inspectionPhoto = await tx.parcelPhoto.findFirst({
+          where: {
+            parcelId: id,
+            purpose: "DELIVERY_SEAL_INSPECTION",
+          },
+          select: { id: true },
+        });
+
+        if (!inspectionPhoto) {
+          return { error: "PHOTO_REQUIRED" as const };
+        }
+
+        const updated = await tx.parcel.updateMany({
+          where: {
+            id,
+            assignedCourierId: user.userId,
+            status: "OUT_FOR_DELIVERY",
+            sealInspectedAt: { not: null },
+            sealRemovedAt: null,
+          },
+          data: {
+            sealRemovedAt: new Date(),
+          },
+        });
+
+        if (updated.count !== 1) {
+          return { error: "UPDATE_FAILED" as const };
+        }
+
+        return { success: true };
+      });
+
+      if ("error" in result) {
+  const messages: Record<string, string> = {
+    INVALID_PARCEL:
+      "Colis introuvable ou non affecté à ce coursier.",
+    INSPECTION_REQUIRED:
+      "Veuillez d'abord inspecter le scellé.",
+    ALREADY_REMOVED:
+      "Le retrait du scellé a déjà été enregistré.",
+    PHOTO_REQUIRED:
+      "La photo d'inspection du scellé est obligatoire.",
+    UPDATE_FAILED:
+      "Impossible de confirmer le retrait du scellé. Vérifiez le statut du colis.",
+  };
+
+  const errorCode = result.error ?? "UPDATE_FAILED";
+
+  res.status(409).json({
+    success: false,
+    message: messages[errorCode] ?? messages.UPDATE_FAILED,
+  });
+  return;
+}
+
+      await recordAuditLog({
+        userId: user.userId,
+        action: "PARCEL_SEAL_REMOVED",
+        entity: "Parcel",
+        entityId: id,
+        details: "Retrait du scellé confirmé après inspection à destination.",
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "Retrait du scellé enregistré avec succès.",
+      });
+    } catch (error) {
+      console.error("Erreur confirmation retrait scellé:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Impossible d'enregistrer le retrait du scellé.",
+      });
+    }
+  }
+);
+
 
 export default router;
+
+
+
+
+

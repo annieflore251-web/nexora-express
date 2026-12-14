@@ -11,7 +11,7 @@ import { recordAuditLog } from "../lib/audit.js";
 
 const router = Router();
 
-router.use(authenticate, authorize("ADMIN", "COORDINATOR"));
+router.use(authenticate);
 
 
 function handleError(error: unknown, res: Response) {
@@ -33,8 +33,53 @@ function handleError(error: unknown, res: Response) {
   });
 }
 
+function getAgencyReportPayload(
+  agency: { id: string; name: string; code: string; isActive: boolean; holdingPeriodDays: number | null; commissionRate: number },
+  reportDate: Date,
+  parcels: {
+    id: string;
+    trackingNumber: string;
+    recipientName: string;
+    recipientPhone: string;
+    status: string;
+    deliveryFee: number | null;
+    createdAt: Date;
+    deliveredAt: Date | null;
+    assignedCourier?: { fullName: string | null } | null;
+  }[]
+) {
+  const totalRevenue = parcels.reduce((sum, parcel) => sum + (parcel.deliveryFee ?? 0), 0);
+  const delivered = parcels.filter((parcel) => parcel.status === "DELIVERED").length;
+  const inProgress = parcels.filter((parcel) => ["AWAITING_DELIVERY", "OUT_FOR_DELIVERY"].includes(parcel.status)).length;
+  const failed = parcels.filter((parcel) => parcel.status === "DELIVERY_FAILED").length;
+  const returned = parcels.filter((parcel) => parcel.status === "RETURNED").length;
+  const pending = parcels.filter((parcel) => !["DELIVERED", "RETURNED", "DELIVERY_FAILED"].includes(parcel.status)).length;
+  const commission = totalRevenue * (agency.commissionRate / 100);
+
+  return {
+    success: true,
+    date: reportDate.toISOString(),
+    agency: {
+      id: agency.id,
+      name: agency.name,
+      code: agency.code,
+    },
+    summary: {
+      totalParcels: parcels.length,
+      delivered,
+      inProgress,
+      failed,
+      returned,
+      pending,
+      totalRevenue,
+      commission,
+    },
+    parcels,
+  };
+}
+
 // Create an agency
-router.post("/", async (req: AuthenticatedRequest, res) => {
+router.post("/", authorize("ADMIN", "COORDINATOR"), async (req: AuthenticatedRequest, res) => {
   try {
     const {
   name,
@@ -44,6 +89,10 @@ router.post("/", async (req: AuthenticatedRequest, res) => {
   phone,
   email,
   holdingPeriodDays,
+  commissionRate,
+  conventionStartDate,
+  conventionEndDate,
+  compensationCeiling,
 } = req.body;
 if (
   holdingPeriodDays !== undefined &&
@@ -73,6 +122,10 @@ if (
         name: name.trim(),
         code: code.trim().toUpperCase(),
         holdingPeriodDays: holdingPeriodDays ?? null,
+        commissionRate: commissionRate ?? 15,
+        conventionStartDate: conventionStartDate ? new Date(conventionStartDate) : null,
+        conventionEndDate: conventionEndDate ? new Date(conventionEndDate) : null,
+        compensationCeiling: compensationCeiling ?? null,
         city: typeof city === "string" && city.trim() ? city.trim() : null,
         address:
           typeof address === "string" && address.trim()
@@ -104,7 +157,7 @@ if (
 });
 
 // List agencies with optional search and active-status filter
-router.get("/", async (req, res) => {
+router.get("/", authorize("ADMIN", "COORDINATOR", "PARTNER"), async (req: AuthenticatedRequest, res) => {
   try {
     const search =
       typeof req.query.search === "string" ? req.query.search.trim() : "";
@@ -121,8 +174,12 @@ router.get("/", async (req, res) => {
       });
     }
 
+    const user = req.user!;
+    const agencyScope = user.role === "PARTNER" ? { id: user.agencyId ?? "__NONE__" } : {};
+
     const agencies = await prisma.agency.findMany({
       where: {
+        ...agencyScope,
         ...(isActive !== undefined ? { isActive } : {}),
         ...(search
           ? {
@@ -138,6 +195,13 @@ router.get("/", async (req, res) => {
       include: { _count: { select: { parcels: true } } },
     });
 
+    if (user.role === "PARTNER" && (!user.agencyId || agencies.length === 0)) {
+      return res.status(403).json({
+        success: false,
+        message: "Ce compte partenaire n'est associé à aucune agence valide.",
+      });
+    }
+
     return res.status(200).json({
       success: true,
       count: agencies.length,
@@ -148,11 +212,185 @@ router.get("/", async (req, res) => {
   }
 });
 
-// View one agency and its most recent parcels
-router.get("/:id", async (req, res) => {
+
+router.get("/:id/statement/monthly", authorize("ADMIN", "COORDINATOR", "PARTNER"), async (req: AuthenticatedRequest, res) => {
   try {
+    const id = String(req.params.id);
+    const month = typeof req.query.month === "string"
+      ? req.query.month
+      : new Date().toISOString().slice(0, 7);
+
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+      return res.status(400).json({
+        success: false,
+        message: "Le mois doit être au format YYYY-MM.",
+      });
+    }
+
+    const startDate = new Date(`${month}-01T00:00:00.000Z`);
+    const endDate = new Date(Date.UTC(
+      startDate.getUTCFullYear(),
+      startDate.getUTCMonth() + 1,
+      1
+    ));
+
     const agency = await prisma.agency.findUnique({
-      where: { id: req.params.id },
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        commissionRate: true,
+      },
+    });
+
+    if (!agency) {
+      return res.status(404).json({
+        success: false,
+        message: "Agence introuvable.",
+      });
+    }
+
+    if (req.user?.role === "PARTNER" && req.user.agencyId !== agency.id) {
+      return res.status(403).json({
+        success: false,
+        message: "Vous ne pouvez consulter que le relevé de votre agence.",
+      });
+    }
+
+    const parcels = await prisma.parcel.findMany({
+      where: {
+        agencyId: id,
+        status: "DELIVERED",
+        deliveredAt: {
+          gte: startDate,
+          lt: endDate,
+        },
+      },
+      select: {
+        id: true,
+        trackingNumber: true,
+        recipientName: true,
+        recipientPhone: true,
+        deliveryFee: true,
+        deliveredAt: true,
+      },
+      orderBy: { deliveredAt: "desc" },
+    });
+
+    const totalDeliveryFees = parcels.reduce(
+      (sum, parcel) => sum + (parcel.deliveryFee ?? 0),
+      0
+    );
+
+    const commissionAmount =
+      Math.round(totalDeliveryFees * (agency.commissionRate / 100));
+
+    return res.status(200).json({
+      success: true,
+      statement: {
+        period: month,
+        agency,
+        totalDeliveredParcels: parcels.length,
+        totalDeliveryFees,
+        commissionRate: agency.commissionRate,
+        commissionAmount,
+        parcels,
+      },
+    });
+  } catch (error) {
+    return handleError(error, res);
+  }
+});
+router.get("/:id/report", authorize("ADMIN", "COORDINATOR", "PARTNER"), async (req: AuthenticatedRequest, res) => {
+  try {
+    const id = String(req.params.id);
+    const dateParam = typeof req.query.date === "string" ? req.query.date : new Date().toISOString().slice(0, 10);
+    const reportDate = new Date(dateParam);
+
+    if (Number.isNaN(reportDate.getTime())) {
+      return res.status(400).json({
+        success: false,
+        message: "La date du rapport est invalide.",
+      });
+    }
+
+    const agency = await prisma.agency.findUnique({
+      where: { id },
+      select: { id: true, name: true, code: true, isActive: true, holdingPeriodDays: true, commissionRate: true },
+    });
+
+    if (!agency) {
+      return res.status(404).json({
+        success: false,
+        message: "Agence introuvable.",
+      });
+    }
+
+    if (req.user?.role === "PARTNER" && req.user.agencyId !== agency.id) {
+      return res.status(403).json({
+        success: false,
+        message: "Vous ne pouvez consulter que les colis de votre agence.",
+      });
+    }
+
+    const startOfDay = new Date(reportDate);
+    startOfDay.setHours(0, 0, 0, 0);
+
+    const endOfDay = new Date(reportDate);
+    endOfDay.setHours(23, 59, 59, 999);
+
+    const parcels = await prisma.parcel.findMany({
+      where: {
+        agencyId: id,
+        createdAt: {
+          gte: startOfDay,
+          lte: endOfDay,
+        },
+      },
+      select: {
+        id: true,
+        trackingNumber: true,
+        recipientName: true,
+        recipientPhone: true,
+        status: true,
+        deliveryFee: true,
+        createdAt: true,
+        deliveredAt: true,
+        assignedCourier: {
+          select: { fullName: true },
+        },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+
+    return res.status(200).json(getAgencyReportPayload(agency, reportDate, parcels));
+  } catch (error) {
+    return handleError(error, res);
+  }
+});
+
+router.get("/:id/report/daily", authorize("ADMIN", "COORDINATOR", "PARTNER"), async (req: AuthenticatedRequest, res) => {
+  const id = String(req.params.id);
+  const dateParam = typeof req.query.date === "string" ? req.query.date : new Date().toISOString().slice(0, 10);
+
+  return res.redirect(307, `/api/agencies/${id}/report?date=${encodeURIComponent(dateParam)}`);
+});
+
+// View one agency and its most recent parcels
+router.get("/:id", authorize("ADMIN", "COORDINATOR", "PARTNER"), async (req: AuthenticatedRequest, res) => {
+  try {
+    const requestAgencyId = String(req.params.id);
+
+    if (req.user?.role === "PARTNER" && req.user.agencyId !== requestAgencyId) {
+      return res.status(403).json({
+        success: false,
+        message: "Vous ne pouvez consulter que les colis de votre agence.",
+      });
+    }
+
+    const agency = await prisma.agency.findUnique({
+      where: { id: requestAgencyId },
       include: {
         _count: { select: { parcels: true } },
         parcels: {
@@ -184,11 +422,11 @@ router.get("/:id", async (req, res) => {
 });
 
 // Update an agency
-router.patch("/:id", async (req: AuthenticatedRequest, res) => {
+router.patch("/:id", authorize("ADMIN", "COORDINATOR"), async (req: AuthenticatedRequest, res) => {
   try {
-    const id = req.params.id;
+    const id = String(req.params.id);
 
-if (typeof id !== "string" || !id.trim()) {
+if (!id.trim()) {
   return res.status(400).json({
     success: false,
     message: "Un identifiant d'agence valide est requis.",
@@ -203,6 +441,10 @@ if (typeof id !== "string" || !id.trim()) {
   email,
   isActive,
   holdingPeriodDays,
+  commissionRate,
+  conventionStartDate,
+  conventionEndDate,
+  compensationCeiling,
 } = req.body;
     const data: Prisma.AgencyUpdateInput = {};
     if (holdingPeriodDays !== undefined) {
@@ -218,6 +460,36 @@ if (typeof id !== "string" || !id.trim()) {
   }
 
   data.holdingPeriodDays = holdingPeriodDays;
+}
+
+if (commissionRate !== undefined) {
+  if (typeof commissionRate !== "number" || !Number.isFinite(commissionRate) || commissionRate < 0 || commissionRate > 100) {
+    return res.status(400).json({ success: false, message: "La commission doit �tre comprise entre 0 et 100 %." });
+  }
+  data.commissionRate = commissionRate;
+}
+
+if (conventionStartDate !== undefined) {
+  const date = conventionStartDate ? new Date(conventionStartDate) : null;
+  if (date && Number.isNaN(date.getTime())) {
+    return res.status(400).json({ success: false, message: "La date de d�but de convention est invalide." });
+  }
+  data.conventionStartDate = date;
+}
+
+if (conventionEndDate !== undefined) {
+  const date = conventionEndDate ? new Date(conventionEndDate) : null;
+  if (date && Number.isNaN(date.getTime())) {
+    return res.status(400).json({ success: false, message: "La date de fin de convention est invalide." });
+  }
+  data.conventionEndDate = date;
+}
+
+if (compensationCeiling !== undefined) {
+  if (compensationCeiling !== null && (!Number.isInteger(compensationCeiling) || compensationCeiling < 0)) {
+    return res.status(400).json({ success: false, message: "Le plafond d'indemnisation doit �tre un entier positif ou nul." });
+  }
+  data.compensationCeiling = compensationCeiling;
 }
 
     if (name !== undefined) {

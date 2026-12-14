@@ -24,3 +24,37 @@ backend/.windsurf/
 
 # Unintended nested React/Vite frontend
 backend/frontend/
+# Private configuration
+backend/.env
+
+# Separate frontend repository
+/nexora-frontend/
+
+# Local backups and temporary archives
+backend-backup/
+nexora-frontend-backup/
+files-to-edit/
+backup-*/
+*.zip
+*.backup
+*.bak
+*.backup-*
+*.bak2
+
+# Temporary test and export files
+backend/*-test-download.*
+f803-export-scan.txt
+
+# Prisma and source-code backups
+backend/prisma/*.backup
+backend/prisma/*.bak
+backend/prisma/*.cod-backup
+backend/prisma/*.delivery-backup
+backend/src/**/*.bak
+backend/src/**/*.backup
+backend/src/**/*.qr-backup
+backend/src/**/*.delivery-backup
+
+# Temporary Gemini experiments
+backend/test-gemini.ts
+backend/test-gemini-rest.mjs

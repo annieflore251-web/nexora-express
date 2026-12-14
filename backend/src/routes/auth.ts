@@ -1,4 +1,4 @@
-
+﻿
 import { Router } from "express";
 import { prisma } from "../lib/prisma.js";
 import { verifyPassword } from "../auth/password.js";
@@ -22,12 +22,12 @@ router.post("/login", async (req, res) => {
       res.status(400).json({
         success: false,
         message:
-          "L'adresse e-mail ou le numéro de téléphone et le mot de passe sont requis.",
+          "L'adresse e-mail ou le numÃ©ro de tÃ©lÃ©phone et le mot de passe sont requis.",
       });
       return;
     }
 
-    const value = identifier.trim();
+    const value = identifier.trim().includes("@") ? identifier.trim().toLowerCase() : identifier.trim();
 
     const user = await prisma.user.findFirst({
       where: {
@@ -63,7 +63,7 @@ router.post("/login", async (req, res) => {
 
     res.status(200).json({
       success: true,
-      message: "Connexion réussie.",
+      message: "Connexion rÃ©ussie.",
       token,
       user: {
         id: user.id,
@@ -74,7 +74,7 @@ router.post("/login", async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Échec de la connexion :", error);
+    console.error("Ã‰chec de la connexion :", error);
     res.status(500).json({
       success: false,
       message: "Une erreur inattendue s'est produite.",
@@ -83,3 +83,4 @@ router.post("/login", async (req, res) => {
 });
 
 export default router;
+

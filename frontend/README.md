@@ -1,75 +1,44 @@
-# Nuxt Minimal Starter
+# NEXORA Express Frontend
 
-Look at the [Nuxt documentation](https://nuxt.com/docs/getting-started/introduction) to learn more.
+Nuxt + Tailwind dashboard for the NEXORA parcel operations platform. It is wired to the existing Express backend routes for authentication, parcel management, agencies, users, pricing, and reporting.
 
-## Setup
+## Stack
 
-Make sure to install dependencies:
+- Nuxt
+- Vue 3
+- Tailwind CSS
+- API base: http://localhost:4000/api
+
+## Local setup
 
 ```bash
-# npm
+cd frontend
 npm install
-
-# pnpm
-pnpm install
-
-# yarn
-yarn install
-
-# bun
-bun install
-```
-
-## Development Server
-
-Start the development server on `http://localhost:3000`:
-
-```bash
-# npm
 npm run dev
-
-# pnpm
-pnpm dev
-
-# yarn
-yarn dev
-
-# bun
-bun run dev
 ```
+
+Optional environment file:
+
+```env
+NUXT_PUBLIC_API_BASE=http://localhost:4000/api
+```
+
+## Backend compatibility
+
+The app targets the existing backend endpoints:
+
+- POST /api/auth/login
+- GET /api/dashboard/stats
+- GET /api/dashboard/delivery-report/export
+- GET /api/parcels
+- POST /api/parcels
+- GET /api/agencies
+- GET /api/users
+- GET /api/pricing
 
 ## Production
 
-Build the application for production:
-
 ```bash
-# npm
 npm run build
-
-# pnpm
-pnpm build
-
-# yarn
-yarn build
-
-# bun
-bun run build
-```
-
-Locally preview production build:
-
-```bash
-# npm
 npm run preview
-
-# pnpm
-pnpm preview
-
-# yarn
-yarn preview
-
-# bun
-bun run preview
 ```
-
-Check out the [deployment documentation](https://nuxt.com/docs/getting-started/deployment) for more information.
